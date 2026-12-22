@@ -43,6 +43,8 @@ Smaller tilesets keep a single `tileset.json`, and `--max-tiles-per-tileset 0` a
 
 3D Tiles 1.1 (`.glb`) output is compressed by default with `EXT_meshopt_compression` and `KHR_mesh_quantization`, typically shrinking tilesets by 70% or more with no visible quality loss. CesiumJS supports both extensions; if your viewer doesn't, pass `--compression none`. 3D Tiles 1.0 (`.pnts`) output is never compressed.
 
+Quantization rounds the positions of each tile to 16 bits per axis, which moves points by at most 1/131,070 of the tile's extent: under 1 mm for a 100 m tile. Tiles where the error could exceed 5 mm per axis, those wider than about 655 m, keep `float32` positions instead, compressed without loss. If you need `float32` positions in every tile, pass `--compression none`.
+
 `--meshopt-khr` uses `KHR_meshopt_compression` instead, the Khronos successor of the EXT extension, whose improved codec produces smaller tiles at the same quality. Viewer support is still limited (CesiumJS added it in version 1.143), so EXT remains the default.
 
 ```bash

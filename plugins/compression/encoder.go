@@ -34,6 +34,10 @@ const (
 // Default pool capacities.
 const defaultCompressedBufferCap = 200000
 
+// DefaultPositionTolerance is the default of WithPositionTolerance, in meters.
+// Tiles up to about 655 m wide stay within it with 16-bit positions.
+const DefaultPositionTolerance = 0.005
+
 // compressedStream holds the metadata for one optional attribute stream
 // (e.g. _INTENSITY or _CLASSIFICATION) in a compressed GLB tile.
 type compressedStream struct {
@@ -45,17 +49,27 @@ type compressedStream struct {
 	accessorType  gltf.AccessorType
 }
 
+// positionStream describes how the positions of a tile are stored.
+type positionStream struct {
+	stride   int            // bytes per point in the raw / fallback buffer
+	accessor *gltf.Accessor // POSITION accessor
+	// dequant is the node matrix restoring the positions when they are
+	// quantized, nil when they are stored as float32.
+	dequant *[16]float64
+}
+
 // CompressedGltfEncoder writes GLB point cloud files applying both
 // KHR_mesh_quantization (POSITION accessor) and EXT_meshopt_compression, or
-// KHR_meshopt_compression with WithKHRMeshopt (all buffer views). Implements
-// GeometryEncoder.
+// KHR_meshopt_compression with WithKHRMeshopt (all buffer views). Tiles too
+// large to quantize within the position tolerance keep float32 positions, see
+// WithPositionTolerance. Implements GeometryEncoder.
 type CompressedGltfEncoder struct {
 	filename  string
 	coordPool *SlicePool[[3]float32]
 	colorPool *SlicePool[[3]uint8]
 	// rawBufPool holds a single reusable byte slice for building the uncompressed
 	// attribute buffers before meshopt encoding. Sized for the largest buffer
-	// (position: n*8 bytes). All attribute builds share it sequentially.
+	// (float32 position: n*12 bytes). All attribute builds share it sequentially.
 	rawBufPool *SlicePool[byte]
 	// attrColPool holds the stride-4 packed column buffers built for optional
 	// attributes; compBufPool holds the compressed output buffer. Both are
@@ -66,6 +80,8 @@ type CompressedGltfEncoder struct {
 	// meshoptExtension is the glTF extension of the compressed buffer views,
 	// which also determines the attribute codec version.
 	meshoptExtension string
+	// positionTolerance is the largest quantization error per axis, in meters.
+	positionTolerance float64
 }
 
 // Option configures a CompressedGltfEncoder.
@@ -78,6 +94,17 @@ type Option func(*CompressedGltfEncoder)
 func WithKHRMeshopt() Option {
 	return func(e *CompressedGltfEncoder) {
 		e.meshoptExtension = khrMeshoptCompression
+	}
+}
+
+// WithPositionTolerance sets the largest error per axis, in meters, that
+// quantizing the positions to 16 bits may introduce (default
+// DefaultPositionTolerance). The error grows with the extent of the tile: tiles
+// that would exceed the tolerance store float32 positions instead, which
+// meshopt compresses without loss. 0 never quantizes, math.Inf(1) always does.
+func WithPositionTolerance(meters float64) Option {
+	return func(e *CompressedGltfEncoder) {
+		e.positionTolerance = meters
 	}
 }
 
@@ -95,11 +122,12 @@ func New(attrs model.Attributes, opts ...Option) *CompressedGltfEncoder {
 		filename:   filename,
 		coordPool:  NewSlicePool[[3]float32](defaultCompressedBufferCap),
 		colorPool:  NewSlicePool[[3]uint8](defaultCompressedBufferCap),
-		rawBufPool: NewSlicePool[byte](defaultCompressedBufferCap * 8),
+		rawBufPool: NewSlicePool[byte](defaultCompressedBufferCap * 12),
 		// covers the compressed-buffer worst-case bound for pos+color+2 attrs
-		attrColPool:      NewSlicePool[byte](defaultCompressedBufferCap * 4),
-		compBufPool:      NewSlicePool[byte](defaultCompressedBufferCap * 24),
-		meshoptExtension: extMeshoptCompression,
+		attrColPool:       NewSlicePool[byte](defaultCompressedBufferCap * 4),
+		compBufPool:       NewSlicePool[byte](defaultCompressedBufferCap * 28),
+		meshoptExtension:  extMeshoptCompression,
+		positionTolerance: DefaultPositionTolerance,
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -192,27 +220,26 @@ func (e *CompressedGltfEncoder) Write(node tree.Node, wp plugin.WriterProvider, 
 		}
 	}
 
-	qPos := quantizePositions(coords[:n])
-
-	// One pooled raw buffer reused for all attribute builds (largest = n*8 for positions).
-	rawBufPtr := e.rawBufPool.GetWithMinCapacity(n * 8)
+	// One pooled raw buffer reused for all attribute builds (largest = n*12 for
+	// float32 positions).
+	rawBufPtr := e.rawBufPool.GetWithMinCapacity(n * 12)
 	rawBuf := *rawBufPtr
 	defer e.rawBufPool.Put(rawBufPtr)
 
 	// Reserve the compressed output buffer from the pool. Worst-case bound:
-	//   pos:   n*8  + n/8  + 33
+	//   pos:   n*12 + n/5  + 33 (float32)
 	//   col:   n*4  + n/16 + 33
 	//   per optional attr: n*4 + n/16 + 33
 	// The compressed streams are always fully overwritten, so no clearing is needed.
-	compCap := n*8 + n/8 + 33 + n*4 + n/16 + 33 + len(columns)*(n*4+n/16+33)
+	compCap := n*12 + n/5 + 33 + n*4 + n/16 + 33 + len(columns)*(n*4+n/16+33)
 	compBufPtr := e.compBufPool.GetWithMinCapacity(compCap)
 	defer e.compBufPool.Put(compBufPtr)
 	compressedBuf := (*compBufPtr)[:0]
 
 	// Encode position (always present)
-	buildPositionRaw(rawBuf[:n*8], qPos, n)
+	pos := e.buildPositions(rawBuf, coords[:n])
 	off0 := len(compressedBuf)
-	compressedBuf = e.encodeStream(compressedBuf, rawBuf[:n*8], n, 8)
+	compressedBuf = e.encodeStream(compressedBuf, rawBuf[:n*pos.stride], n, pos.stride)
 	cLen0 := len(compressedBuf) - off0
 
 	// Encode color (always present)
@@ -254,7 +281,7 @@ func (e *CompressedGltfEncoder) Write(node tree.Node, wp plugin.WriterProvider, 
 
 	if err := buildAndSaveCompressedGltf(
 		w,
-		n, qPos, compressedBuf,
+		n, pos, compressedBuf,
 		off0, cLen0, off1, cLen1,
 		optStreams,
 		extJsonStr,
@@ -264,6 +291,64 @@ func (e *CompressedGltfEncoder) Write(node tree.Node, wp plugin.WriterProvider, 
 	}
 	closed = true
 	return w.Close()
+}
+
+// buildPositions writes the raw position stream of a tile to buf, quantized if
+// that keeps the error within the position tolerance and as float32 otherwise.
+func (e *CompressedGltfEncoder) buildPositions(buf []byte, coords [][3]float32) positionStream {
+	n := len(coords)
+	if quantizationError(coords) > e.positionTolerance {
+		buildFloatPositionRaw(buf[:n*12], coords)
+		minVal, maxVal := positionBounds(coords)
+		return positionStream{
+			stride: 12,
+			accessor: &gltf.Accessor{
+				BufferView:    gltf.Index(0),
+				ComponentType: gltf.ComponentFloat,
+				Type:          gltf.AccessorVec3,
+				Count:         n,
+				Min:           []float64{float64(minVal[0]), float64(minVal[1]), float64(minVal[2])},
+				Max:           []float64{float64(maxVal[0]), float64(maxVal[1]), float64(maxVal[2])},
+			},
+		}
+	}
+
+	qPos := quantizePositions(coords)
+	buildPositionRaw(buf[:n*8], qPos, n)
+
+	// Compute quantized accessor bounds.
+	posMin := [3]float64{65535, 65535, 65535}
+	posMax := [3]float64{0, 0, 0}
+	for _, d := range qPos.Data {
+		for axis := 0; axis < 3; axis++ {
+			v := float64(d[axis])
+			posMin[axis] = min(posMin[axis], v)
+			posMax[axis] = max(posMax[axis], v)
+		}
+	}
+	dequant := dequantNodeMatrix(qPos)
+	return positionStream{
+		stride: 8,
+		accessor: &gltf.Accessor{
+			BufferView:    gltf.Index(0),
+			ComponentType: gltf.ComponentUshort,
+			Type:          gltf.AccessorVec3,
+			Normalized:    true,
+			Count:         n,
+			Min:           posMin[:],
+			Max:           posMax[:],
+		},
+		dequant: &dequant,
+	}
+}
+
+// buildFloatPositionRaw writes stride=12 bytes per point: [float32 x, float32 y, float32 z]
+func buildFloatPositionRaw(buf []byte, coords [][3]float32) {
+	for i, c := range coords {
+		for axis, v := range c {
+			binary.LittleEndian.PutUint32(buf[i*12+axis*4:], math.Float32bits(v))
+		}
+	}
 }
 
 // buildPositionRaw writes stride=8 bytes per point: [uint16 x, uint16 y, uint16 z, uint16 pad]
@@ -322,7 +407,7 @@ func compressedAttributeComponentType(t model.AttributeType) (gltf.ComponentType
 func buildAndSaveCompressedGltf(
 	w io.Writer,
 	n int,
-	qPos QuantizedPositions,
+	pos positionStream,
 	compressedBuf []byte,
 	off0, cLen0 int,
 	off1, cLen1 int,
@@ -336,8 +421,9 @@ func buildAndSaveCompressedGltf(
 		Version:   "2.0",
 	}
 
-	// Fallback buffer (Buffer 1) layout: pos stride 8, color stride 4, each optional stride 4.
-	fallbackSize := n*8 + n*4 + len(optStreams)*n*4
+	// Fallback buffer (Buffer 1) layout: pos stride 8 or 12, color stride 4, each optional stride 4.
+	posSize := n * pos.stride
+	fallbackSize := posSize + n*4 + len(optStreams)*n*4
 
 	doc.Buffers = []*gltf.Buffer{
 		// Buffer 0: compressed data → GLB binary chunk
@@ -361,15 +447,15 @@ func buildAndSaveCompressedGltf(
 		{
 			Buffer:     1,
 			ByteOffset: 0,
-			ByteLength: n * 8,
-			ByteStride: 8,
+			ByteLength: posSize,
+			ByteStride: pos.stride,
 			Target:     gltf.TargetArrayBuffer,
 			Extensions: gltf.Extensions{
 				meshoptExt: map[string]interface{}{
 					"buffer":     uint32(0),
 					"byteOffset": off0,
 					"byteLength": cLen0,
-					"byteStride": uint32(8),
+					"byteStride": uint32(pos.stride),
 					"mode":       "ATTRIBUTES",
 					"count":      n,
 				},
@@ -377,7 +463,7 @@ func buildAndSaveCompressedGltf(
 		},
 		{
 			Buffer:     1,
-			ByteOffset: n * 8,
+			ByteOffset: posSize,
 			ByteLength: n * 4,
 			ByteStride: 4,
 			Target:     gltf.TargetArrayBuffer,
@@ -396,7 +482,7 @@ func buildAndSaveCompressedGltf(
 	for i, s := range optStreams {
 		bvs = append(bvs, &gltf.BufferView{
 			Buffer:     1,
-			ByteOffset: n*12 + i*n*4,
+			ByteOffset: posSize + n*4 + i*n*4,
 			ByteLength: n * 4,
 			ByteStride: s.stride,
 			Target:     gltf.TargetArrayBuffer,
@@ -414,32 +500,9 @@ func buildAndSaveCompressedGltf(
 	}
 	doc.BufferViews = bvs
 
-	// Compute quantized accessor bounds.
-	posMin := [3]float64{65535, 65535, 65535}
-	posMax := [3]float64{0, 0, 0}
-	for _, d := range qPos.Data {
-		for axis := 0; axis < 3; axis++ {
-			v := float64(d[axis])
-			if v < posMin[axis] {
-				posMin[axis] = v
-			}
-			if v > posMax[axis] {
-				posMax[axis] = v
-			}
-		}
-	}
-
 	// Accessors: ACC0=position, ACC1=color, ACC2..=optional streams
 	accs := []*gltf.Accessor{
-		{
-			BufferView:    gltf.Index(0),
-			ComponentType: gltf.ComponentUshort,
-			Type:          gltf.AccessorVec3,
-			Normalized:    true,
-			Count:         n,
-			Min:           []float64{posMin[0], posMin[1], posMin[2]},
-			Max:           []float64{posMax[0], posMax[1], posMax[2]},
-		},
+		pos.accessor,
 		{
 			BufferView:    gltf.Index(1),
 			ComponentType: gltf.ComponentUbyte,
@@ -483,31 +546,31 @@ func buildAndSaveCompressedGltf(
 		}},
 	}}
 
-	// Node 0: Y-up → Z-up rotation, no mesh, parent of Node 1.
-	// Node 1: dequantization scale+offset matrix, holds the mesh.
-	doc.Nodes = []*gltf.Node{
-		{
-			Name:     "PointCloud",
-			Children: []int{1},
-			Matrix:   [16]float64{1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1},
-		},
-		{
+	// Node 0: Y-up → Z-up rotation. It holds the mesh, unless the positions are
+	// quantized: then Node 1, its child, holds it with the dequantization
+	// scale+offset matrix.
+	root := &gltf.Node{
+		Name:   "PointCloud",
+		Matrix: [16]float64{1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1},
+	}
+	doc.Nodes = []*gltf.Node{root}
+	extensions := []string{meshoptExt}
+	if pos.dequant != nil {
+		root.Children = []int{1}
+		doc.Nodes = append(doc.Nodes, &gltf.Node{
 			Name:   "PointCloudDequant",
 			Mesh:   gltf.Index(0),
-			Matrix: dequantNodeMatrix(qPos),
-		},
+			Matrix: *pos.dequant,
+		})
+		extensions = []string{"KHR_mesh_quantization", meshoptExt}
+	} else {
+		root.Mesh = gltf.Index(0)
 	}
 
 	doc.Scenes[0].Nodes = append(doc.Scenes[0].Nodes, 0)
 
-	doc.ExtensionsUsed = []string{
-		"KHR_mesh_quantization",
-		meshoptExt,
-	}
-	doc.ExtensionsRequired = []string{
-		"KHR_mesh_quantization",
-		meshoptExt,
-	}
+	doc.ExtensionsUsed = extensions
+	doc.ExtensionsRequired = extensions
 	if extJsonStr != "" {
 		doc.Extensions = gltf.Extensions{
 			"EXT_structural_metadata": json.RawMessage(extJsonStr),

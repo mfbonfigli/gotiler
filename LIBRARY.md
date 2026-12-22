@@ -202,8 +202,13 @@ Available encoders are:
 
 The compressed encoders are registered by the `plugins/compression` package. The KHR variant
 produces smaller tiles but needs a loader supporting `KHR_meshopt_compression`, such as CesiumJS
-1.143 or later; `compression.New(attrs, compression.WithKHRMeshopt())` builds it directly. To
-write legacy `.pnts` content:
+1.143 or later; `compression.New(attrs, compression.WithKHRMeshopt())` builds it directly.
+
+Tiles too large to quantize their positions within 5 mm per axis keep `float32` positions.
+`compression.WithPositionTolerance(meters)` changes this limit for encoders built with
+`compression.New`: `0` never quantizes positions.
+
+To write legacy `.pnts` content:
 
 ```go
 opts := tiler.NewTilerOptions(

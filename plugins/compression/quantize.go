@@ -12,6 +12,36 @@ type QuantizedPositions struct {
 	Offset [3]float64  // min per axis
 }
 
+// positionBounds returns the min and max of coords per axis. coords must not be empty.
+func positionBounds(coords [][3]float32) (minVal, maxVal [3]float32) {
+	minVal, maxVal = coords[0], coords[0]
+	for _, c := range coords[1:] {
+		for axis, v := range c {
+			if v < minVal[axis] {
+				minVal[axis] = v
+			}
+			if v > maxVal[axis] {
+				maxVal[axis] = v
+			}
+		}
+	}
+	return minVal, maxVal
+}
+
+// quantizationError returns the largest error per axis that quantizePositions
+// can introduce on coords: half a quantization step along the longest axis.
+func quantizationError(coords [][3]float32) float64 {
+	if len(coords) == 0 {
+		return 0
+	}
+	minVal, maxVal := positionBounds(coords)
+	var span float64
+	for axis := range minVal {
+		span = max(span, float64(maxVal[axis])-float64(minVal[axis]))
+	}
+	return span / 65535 / 2
+}
+
 // quantizePositions maps []float32 XYZ coords to UNSIGNED_SHORT normalized [0,65535].
 // Returns the quantized data and per-axis dequantization parameters.
 func quantizePositions(coords [][3]float32) QuantizedPositions {
@@ -24,20 +54,7 @@ func quantizePositions(coords [][3]float32) QuantizedPositions {
 		}
 	}
 
-	// Find min/max per axis
-	minVal := [3]float32{coords[0][0], coords[0][1], coords[0][2]}
-	maxVal := [3]float32{coords[0][0], coords[0][1], coords[0][2]}
-	for i := 1; i < n; i++ {
-		for axis := 0; axis < 3; axis++ {
-			v := coords[i][axis]
-			if v < minVal[axis] {
-				minVal[axis] = v
-			}
-			if v > maxVal[axis] {
-				maxVal[axis] = v
-			}
-		}
-	}
+	minVal, maxVal := positionBounds(coords)
 
 	// Compute scale and offset per axis in float64.
 	// Degenerate axis (all points share the same coordinate): scale=1.0 so the
