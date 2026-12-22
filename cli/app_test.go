@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/mfbonfigli/gotiler/v3/plugins/compression"
 	"github.com/mfbonfigli/gotiler/v3/plugins/subsampler"
+	"github.com/mfbonfigli/gotiler/v3/plugins/threetz"
 	"github.com/mfbonfigli/gotiler/v3/tiler"
 	"github.com/mfbonfigli/gotiler/v3/tiler/model"
 	"github.com/mfbonfigli/gotiler/v3/tiler/mutator"
@@ -104,7 +106,7 @@ func TestHelpWrapsFlagUsageIntoAlignedColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	for _, flag := range []string{"--colorize", "--compression", "--meshopt-khr", "--subsample", "--geotiff-colorize", "--3tz"} {
+	for _, flag := range []string{"--colorize", "--compression", "--meshopt-khr", "--subsample", "--geotiff-colorize", "--3tz", "--3tz-compression"} {
 		if !strings.Contains(out, flag) {
 			t.Fatalf("expected help to document %s, got %q", flag, out)
 		}
@@ -963,6 +965,82 @@ func Test3TZPackagesTilesetInsideOutputFolder(t *testing.T) {
 	}
 }
 
+func Test3TZCompression(t *testing.T) {
+	content := strings.Repeat("glb-bytes", 100)
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		method uint16
+	}{
+		{"default", nil, zip.Store},
+		{"store", []string{"--3tz-compression", "store"}, zip.Store},
+		{"deflate", []string{"--3tz-compression", "deflate"}, zip.Deflate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := filepath.Join(t.TempDir(), "myfile.las")
+			if err := touchFile(input); err != nil {
+				t.Fatal(err)
+			}
+			out := t.TempDir()
+			writeFile(t, filepath.Join(out, "tileset.json"), `{"asset":{"version":"1.1"}}`)
+			writeFile(t, filepath.Join(out, "data", "d.glb"), content)
+
+			_, run := newMockApp()
+			if err := run(append(tc.args, "-o", out, "--3tz", input)...); err != nil {
+				t.Fatalf("tiling: %v", err)
+			}
+
+			r, err := zip.OpenReader(filepath.Join(out, threeTZFilename))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			methods := map[string]uint16{}
+			for _, f := range r.File {
+				methods[f.Name] = f.Method
+			}
+			// The 3tz format requires a stored index.
+			want := map[string]uint16{"tileset.json": tc.method, "data/d.glb": tc.method, threetz.IndexFilename: zip.Store}
+			if !reflect.DeepEqual(methods, want) {
+				t.Errorf("entry methods = %v, want %v", methods, want)
+			}
+			tile, err := fs.ReadFile(r, "data/d.glb")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(tile) != content {
+				t.Error("the archived tile differs from the written one")
+			}
+		})
+	}
+}
+
+func TestInvalid3TZCompressionFailsBeforeTiling(t *testing.T) {
+	input := filepath.Join(t.TempDir(), "myfile.las")
+	if err := touchFile(input); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"unknown value", []string{"--3tz", "--3tz-compression", "zstd"}, `unsupported value "zstd"`},
+		{"without --3tz", []string{"--3tz-compression", "deflate"}, "--3tz-compression requires --3tz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockTiler, run := newMockApp()
+			err := run(append(tc.args, "-o", t.TempDir(), input)...)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+			if mockTiler.ProcessFilesCalled {
+				t.Error("tiling started despite the invalid --3tz-compression")
+			}
+		})
+	}
+}
+
 func Test3TZFolderModePackagesEachTileset(t *testing.T) {
 	tmp := t.TempDir()
 	input := filepath.Join(tmp, "clouds")
@@ -1017,7 +1095,7 @@ func readArchiveNames(t *testing.T, archivePath string) map[string]bool {
 func TestPackageTilesetFailsWithoutRootTileset(t *testing.T) {
 	out := t.TempDir()
 	writeFile(t, filepath.Join(out, "data", "d.glb"), "glb-bytes")
-	if err := packageTileset(out); err == nil {
+	if err := packageTileset(out, zip.Store); err == nil {
 		t.Fatal("expected packaging to fail without a root tileset.json")
 	}
 	if _, err := os.Stat(filepath.Join(out, threeTZFilename)); !os.IsNotExist(err) {

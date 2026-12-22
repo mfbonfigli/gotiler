@@ -41,6 +41,7 @@ The flags of `gotiler pcloud`.
 | `--meshopt-khr`             | `false`                    | Use `KHR_meshopt_compression` instead of `EXT_meshopt_compression`. |
 | `--subsample`               | `100`                      | Percentage of points to keep, in (0, 100]. |
 | `--3tz`                     | `false`                    | Write each tileset as a single `.3tz` archive, see [3TZ archives](/gotiler/guides/output/#3tz-archives). |
+| `--3tz-compression`         | `store`                    | With `--3tz`: `store` or `deflate`, see [3TZ archives](/gotiler/guides/output/#3tz-archives). |
 | `--join`, `-j`              | `false`                    | Merge all files of an input folder into one tileset. |
 | `--plain`                   | `false`                    | Print plain progress messages instead of progress bars. |
 | `--preview`                 | `false`                    | After tiling, open the tileset in the browser viewer, see [Viewing and positioning](/gotiler/guides/viewer/). Needs a single tileset: a file input, or a folder with `--join`, without `--3tz`. |

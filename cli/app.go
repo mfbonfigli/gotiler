@@ -109,6 +109,12 @@ const DefaultVersion = "3.0.1"
 // output folder when --3tz is active.
 const threeTZFilename = "tileset.3tz"
 
+// threeTZMethods maps the --3tz-compression values to ZIP methods.
+var threeTZMethods = map[string]uint16{
+	"store":   threetz.MethodStore,
+	"deflate": threetz.MethodDeflate,
+}
+
 type TilerProvider func() (tiler.Tiler, error)
 
 type CommandFactory func(Context) *cli.Command
@@ -482,6 +488,12 @@ func getFlags(c *cliOpts) []cli.Flag {
 			Usage:       `write each tileset as a single OGC 3D Tiles Archive (".3tz" file) saved inside the tileset's output folder, instead of a folder of loose tiles. Folder inputs without --join produce one archive per file, each inside its own output subfolder.`,
 			Destination: &c.threeTZ,
 		},
+		&cli.StringFlag{
+			Name:        "3tz-compression",
+			Value:       c.threeTZCompression,
+			Usage:       `only with --3tz: how files are stored in the archive. "store" (default) adds them as they are, which is faster to write and read, "deflate" compresses them, which makes the archive smaller.`,
+			Destination: &c.threeTZCompression,
+		},
 		&cli.BoolFlag{
 			Name:        "plain",
 			Value:       c.plain,
@@ -519,11 +531,12 @@ type cliOpts struct {
 	scale       float64
 	inputUpAxis string
 	// output and pipeline extensions
-	compression     string
-	meshoptKHR      bool
-	subsample       float64
-	geoTIFFColorize string
-	threeTZ         bool
+	compression        string
+	meshoptKHR         bool
+	subsample          float64
+	geoTIFFColorize    string
+	threeTZ            bool
+	threeTZCompression string
 	// profiler is the global profile, which launch stops before exiting
 	profiler *profiler
 }
@@ -557,6 +570,7 @@ func defaultCliOptions() *cliOpts {
 		subsample:             100,
 		geoTIFFColorize:       "",
 		threeTZ:               false,
+		threeTZCompression:    "store",
 	}
 }
 
@@ -875,7 +889,7 @@ func (c *cliOpts) threeTZSummary() string {
 	if !c.threeTZ {
 		return "Disabled"
 	}
-	return threeTZFilename + " in each tileset's output folder"
+	return fmt.Sprintf("%s (%s) in each output folder", threeTZFilename, c.threeTZCompression)
 }
 
 func formatInitialGeometricError(ge float64) string {
@@ -1096,6 +1110,12 @@ func pointCloudCommand(provider TilerProvider, opts *cliOpts, inputPath string) 
 	if opts.preview && opts.threeTZ {
 		return fmt.Errorf("--preview cannot show .3tz archives: remove --3tz")
 	}
+	if _, ok := threeTZMethods[opts.threeTZCompression]; !ok {
+		return fmt.Errorf(`--3tz-compression: unsupported value %q, expected "store" or "deflate"`, opts.threeTZCompression)
+	}
+	if opts.threeTZCompression != "store" && !opts.threeTZ {
+		return fmt.Errorf("--3tz-compression requires --3tz")
+	}
 
 	t, err := provider()
 	if err != nil {
@@ -1182,7 +1202,7 @@ func (c *cliOpts) packageTilesets(inputFiles []string) error {
 		}
 	}
 	for _, folder := range folders {
-		if err := packageTileset(folder); err != nil {
+		if err := packageTileset(folder, threeTZMethods[c.threeTZCompression]); err != nil {
 			return fmt.Errorf("--3tz: %v", err)
 		}
 	}
@@ -1191,10 +1211,10 @@ func (c *cliOpts) packageTilesets(inputFiles []string) error {
 
 // packageTileset archives the tileset in outputFolder into a .3tz file inside
 // the folder itself, then removes the loose tileset files, leaving the archive
-// as the only artifact.
-func packageTileset(outputFolder string) error {
+// as the only artifact. method is the ZIP method of the archived files.
+func packageTileset(outputFolder string, method uint16) error {
 	archivePath := filepath.Join(outputFolder, threeTZFilename)
-	archive, err := threetz.New(archivePath)
+	archive, err := threetz.New(archivePath, threetz.WithCompressionMethod(method))
 	if err != nil {
 		return err
 	}

@@ -58,6 +58,12 @@ gotiler pcloud -o ./out --meshopt-khr ./input.las
 gotiler pcloud -o ./out --3tz ./input.las
 ```
 
+The files are stored in the archive as they are, which is faster to write and read. `--3tz-compression deflate` compresses them for a smaller archive, which also helps with tiles that already use meshopt compression. The viewer or server that reads the archive must support deflated entries.
+
+```bash
+gotiler pcloud -o ./out --3tz --3tz-compression deflate ./input.las
+```
+
 ## Subsampling
 
 `--subsample` keeps the given percentage of the points, picked at random, to thin out huge datasets.
