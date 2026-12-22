@@ -104,6 +104,19 @@ func (opts *TilerOptions) validateEncoder() error {
 	return nil
 }
 
+// encoderAttributes returns the attributes the configured encoder reads on top
+// of the output attributes.
+func (opts *TilerOptions) encoderAttributes() model.Attributes {
+	factory, ok := plugin.GeometryEncoderFactoryFor(opts.encoderID)
+	if !ok {
+		return nil
+	}
+	if requester, ok := factory(opts.attributes).(plugin.AttributeRequester); ok {
+		return requester.RequiredAttributes()
+	}
+	return nil
+}
+
 // WithPlacement enables ungeoreferenced input mode: no CRS is required, the
 // input coordinates are treated as a local cartesian system in meters and
 // placed on the globe according to the given Placement. Mutually exclusive

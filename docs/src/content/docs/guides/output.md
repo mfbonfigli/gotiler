@@ -45,6 +45,8 @@ Smaller tilesets keep a single `tileset.json`, and `--max-tiles-per-tileset 0` a
 
 Quantization rounds the positions of each tile to 16 bits per axis, which moves points by at most 1/131,070 of the tile's extent: under 1 mm for a 100 m tile. Tiles where the error could exceed 5 mm per axis, those wider than about 655 m, keep `float32` positions instead, compressed without loss. If you need `float32` positions in every tile, pass `--compression none`.
 
+The points of compressed tiles are sorted by GPS time, or by position when the input has none, because similar neighbours compress better. GPS time is read for this even if it is not among the exported attributes, which takes 8 more bytes per point of temporary disk space.
+
 `--meshopt-khr` uses `KHR_meshopt_compression` instead, the Khronos successor of the EXT extension, whose improved codec produces smaller tiles at the same quality. Viewer support is still limited (CesiumJS added it in version 1.143), so EXT remains the default.
 
 ```bash

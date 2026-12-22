@@ -37,6 +37,14 @@ type GeometryEncoder interface {
 	ContentFilename() string
 }
 
+// AttributeRequester is an optional GeometryEncoder interface for encoders that
+// read attributes of the points without necessarily writing them. Attributes
+// that were not requested as output reach the encoder with SkipIncomplete set
+// in their summary; those missing from the input have an empty type.
+type AttributeRequester interface {
+	RequiredAttributes() model.Attributes
+}
+
 // GeometryEncoderFactory creates a geometry encoder for an attribute set. The
 // encoder determines its own tileset version and output filename.
 type GeometryEncoderFactory func(attrs model.Attributes) GeometryEncoder

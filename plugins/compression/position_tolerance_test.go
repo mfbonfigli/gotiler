@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/mfbonfigli/gotiler/v3/tiler/model"
@@ -35,7 +36,13 @@ type decodedTile struct {
 
 func decodeTile(t *testing.T, encoder *CompressedGltfEncoder, points []model.Point) decodedTile {
 	t.Helper()
-	glb := encodeWith(t, encoder, newMockNode(points...))
+	// the encoder sorts by GPS time: an increasing one keeps the points in order
+	summaries := []model.AttributeSummary{{Name: model.AttrGpsTime, Type: model.AttributeFloat64, SkipIncomplete: true}}
+	timed := slices.Clone(points)
+	for i := range timed {
+		timed[i].Attributes = packSummaryValues(summaries, map[string]any{model.AttrGpsTime: float64(i)})
+	}
+	glb := encodeWith(t, encoder, newMockNodeWithSummaries(summaries, timed...))
 	doc := parseGLBJSON(t, glb)
 	accessor := mustMapFromValue(t, mustList(t, doc, "accessors")[0], "accessors[0]")
 	bufferView := mustMapFromValue(t, mustList(t, doc, "bufferViews")[0], "bufferViews[0]")

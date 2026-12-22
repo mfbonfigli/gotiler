@@ -171,7 +171,7 @@ func (t *GoTiler) processFiles(inputFiles []string, outputFolder string, sourceC
 	if opts.treeProvider != nil {
 		provider = opts.treeProvider
 	}
-	inputAttributes := mergeAttributes(opts.attributes, mutatorPipeline.RequiredAttributes())
+	inputAttributes := mergeAttributes(opts.attributes, mutatorPipeline.RequiredAttributes(), opts.encoderAttributes())
 	tr := provider(treeOptions(opts, inputAttributes), outputFolder)
 	defer tr.Dispose()
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 
+	"github.com/mfbonfigli/gotiler/v3/internal/radix"
 	"github.com/mfbonfigli/gotiler/v3/tiler/encoding"
 	"github.com/mfbonfigli/gotiler/v3/tiler/model"
 	"github.com/mfbonfigli/gotiler/v3/tiler/plugin"
@@ -77,6 +78,7 @@ type CompressedGltfEncoder struct {
 	// and per-tile allocations of this size are measurable GC pressure.
 	attrColPool *SlicePool[byte]
 	compBufPool *SlicePool[byte]
+	orderPool   *SlicePool[radix.Item]
 	// meshoptExtension is the glTF extension of the compressed buffer views,
 	// which also determines the attribute codec version.
 	meshoptExtension string
@@ -126,6 +128,7 @@ func New(attrs model.Attributes, opts ...Option) *CompressedGltfEncoder {
 		// covers the compressed-buffer worst-case bound for pos+color+2 attrs
 		attrColPool:       NewSlicePool[byte](defaultCompressedBufferCap * 4),
 		compBufPool:       NewSlicePool[byte](defaultCompressedBufferCap * 28),
+		orderPool:         NewSlicePool[radix.Item](defaultCompressedBufferCap),
 		meshoptExtension:  extMeshoptCompression,
 		positionTolerance: DefaultPositionTolerance,
 	}
@@ -154,6 +157,12 @@ func (e *CompressedGltfEncoder) TilesetVersion() version.TilesetVersion {
 
 func (e *CompressedGltfEncoder) ContentFilename() string {
 	return e.filename
+}
+
+// RequiredAttributes requests the GPS time, which the points are sorted by, see
+// sortPoints.
+func (e *CompressedGltfEncoder) RequiredAttributes() model.Attributes {
+	return model.NewAttributes(model.AttrGpsTime)
 }
 
 func (e *CompressedGltfEncoder) Write(node tree.Node, wp plugin.WriterProvider, prefix string) error {
@@ -189,10 +198,19 @@ func (e *CompressedGltfEncoder) Write(node tree.Node, wp plugin.WriterProvider, 
 		columnData[i] = *colPtr
 	}
 
+	orderPtr := e.orderPool.GetWithMinCapacity(n)
+	defer e.orderPool.Put(orderPtr)
+	order := *orderPtr
+	gpsTime, hasGpsTime := gpsTimeColumn(node)
+
 	for i := 0; i < n; i++ {
 		pt, err := pts.Next()
 		if err != nil {
 			return err
+		}
+		order[i] = radix.Item{Value: uint64(i)}
+		if hasGpsTime {
+			order[i].Key = float64Key(encoding.ColumnBytes(pt, gpsTime))
 		}
 		coords[i][0] = pt.X
 		coords[i][1] = pt.Y
@@ -217,6 +235,23 @@ func (e *CompressedGltfEncoder) Write(node tree.Node, wp plugin.WriterProvider, 
 				continue
 			}
 			copy(columnData[j][i*4:], b)
+		}
+	}
+
+	orderScratch := e.orderPool.GetWithMinCapacity(n)
+	defer e.orderPool.Put(orderScratch)
+	sortPoints(order, *orderScratch, coords[:n])
+	coordScratch := e.coordPool.GetWithMinCapacity(n)
+	defer e.coordPool.Put(coordScratch)
+	reorder(coords[:n], *coordScratch, order)
+	colorScratch := e.colorPool.GetWithMinCapacity(n)
+	defer e.colorPool.Put(colorScratch)
+	reorder(colors[:n], *colorScratch, order)
+	if len(columnData) > 0 {
+		columnScratch := e.attrColPool.GetWithMinCapacity(n * 4)
+		defer e.attrColPool.Put(columnScratch)
+		for _, column := range columnData {
+			reorderColumn(column, *columnScratch, order)
 		}
 	}
 

@@ -18,6 +18,7 @@ import (
 	"github.com/mfbonfigli/gotiler/v3/tiler/geom"
 	"github.com/mfbonfigli/gotiler/v3/tiler/model"
 	"github.com/mfbonfigli/gotiler/v3/tiler/mutator"
+	"github.com/mfbonfigli/gotiler/v3/tiler/plugin"
 	"github.com/mfbonfigli/gotiler/v3/tiler/pointcloud"
 	"github.com/mfbonfigli/gotiler/v3/tiler/tree"
 )
@@ -174,6 +175,42 @@ func TestTilerProcessFile(t *testing.T) {
 	}
 	if actual := w.Ctx; actual != c {
 		t.Errorf("expected different context")
+	}
+}
+
+// requestingEncoder is an encoder that reads an attribute it does not write.
+type requestingEncoder struct{ plugin.GeometryEncoder }
+
+func (requestingEncoder) RequiredAttributes() model.Attributes {
+	return model.NewAttributes(model.AttrGpsTime)
+}
+
+func TestTilerProcessFileReadsEncoderAttributes(t *testing.T) {
+	plugin.RegisterGeometryEncoder("requesting", func(model.Attributes) plugin.GeometryEncoder { return requestingEncoder{} })
+	tiler, err := NewGoTiler()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var readerAttrs model.Attributes
+	var treeOpts tree.Options
+	tiler.writerProvider = func(string, *TilerOptions) (writer.Writer, error) { return &writer.MockWriter{}, nil }
+	tiler.treeProvider = func(opts tree.Options, output string) tree.Tree {
+		treeOpts = opts
+		return &testtree.MockNode{}
+	}
+	tiler.pointcloudReaderProvider = func(_ []string, _ string, _ bool, attrs model.Attributes) (pointcloud.Reader, error) {
+		readerAttrs = attrs
+		return &pc.MockLasReader{}, nil
+	}
+	opts := NewTilerOptions(WithEncoder("requesting"))
+	if err := tiler.ProcessFiles([]string{"abc.las"}, "out", "EPSG:123", opts, context.TODO()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !readerAttrs.Has(model.AttrGpsTime) || !treeOpts.Attributes.Has(model.AttrGpsTime) {
+		t.Errorf("the attribute of the encoder is not read: reader %v, tree %v", readerAttrs, treeOpts.Attributes)
+	}
+	if treeOpts.OutputAttributes.Has(model.AttrGpsTime) {
+		t.Errorf("the attribute of the encoder is written: %v", treeOpts.OutputAttributes)
 	}
 }
 

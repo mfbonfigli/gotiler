@@ -61,9 +61,12 @@ func TestCompressedEncoderKHRModeUsesKHRExtension(t *testing.T) {
 // view of a tile written in each mode and checks it against the tile data.
 func TestCompressedEncoderStreamsDecodeToTileData(t *testing.T) {
 	attrs := model.NewAttributes(model.AttrIntensity, model.AttrClassification)
-	summaries := standardSummaries(attrs)
+	summaries := append(standardSummaries(attrs), model.AttributeSummary{
+		Name: model.AttrGpsTime, Type: model.AttributeFloat64, SkipIncomplete: true,
+	})
 	rng := rand.New(rand.NewPCG(3, 5))
 	points := make([]model.Point, 700)
+	gpsTimes := rng.Perm(len(points))
 	for i := range points {
 		points[i] = model.Point{
 			X: rng.Float32() * 100, Y: rng.Float32() * 100, Z: rng.Float32() * 10,
@@ -71,6 +74,7 @@ func TestCompressedEncoderStreamsDecodeToTileData(t *testing.T) {
 			Attributes: packSummaryValues(summaries, map[string]any{
 				model.AttrIntensity:      uint16(rng.Uint32()),
 				model.AttrClassification: uint8(rng.IntN(32)),
+				model.AttrGpsTime:        float64(gpsTimes[i]),
 			}),
 		}
 	}
@@ -81,7 +85,8 @@ func TestCompressedEncoderStreamsDecodeToTileData(t *testing.T) {
 	colors := make([][3]uint8, n)
 	intensity := make([]byte, n*4)
 	classification := make([]byte, n*4)
-	for i, pt := range points {
+	for j, pt := range points {
+		i := gpsTimes[j] // the points are written in the order of their GPS time
 		coords[i] = [3]float32{pt.X, pt.Y, pt.Z}
 		colors[i] = [3]uint8{srgbToLinear[pt.R], srgbToLinear[pt.G], srgbToLinear[pt.B]}
 		binary.LittleEndian.PutUint16(intensity[i*4:], binary.LittleEndian.Uint16(pt.Attributes[0:]))
